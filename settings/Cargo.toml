@@ -1,0 +1,9 @@
+[package]
+name = "gsr-settings"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gsr-core = { path = "../core" }
+gtk4 = { version = "0.11", features = ["v4_12"] }
+gtk4-layer-shell = "0.9"

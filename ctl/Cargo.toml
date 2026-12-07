@@ -1,0 +1,7 @@
+[package]
+name = "gsr-ctl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gsr-core = { path = "../core" }

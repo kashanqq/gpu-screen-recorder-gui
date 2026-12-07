@@ -27,3 +27,7 @@ Installs into `~/.local/bin`. Hyprland (Lua config) key binds: `contrib/hyprland
 Config: `~/.config/gsr-gui/config.toml` (saved automatically from the bar).
 
 Tested on Hyprland with NVIDIA. KDE and GNOME are untested; GNOME has no layer-shell, so the bar is a normal window there.
+
+## License
+
+[MIT](LICENSE)

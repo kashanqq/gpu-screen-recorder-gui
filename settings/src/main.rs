@@ -1,23 +1,25 @@
 //! gsr-settings: thin top bar with expandable sections. Lives only while open.
+#![allow(deprecated)]
 mod gpu;
 
 use gsr_core::{
     config::{is_output, Config, Mode},
     devices, ipc,
 };
-use gtk4::{self as gtk, gio, glib, prelude::*};
+use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::{Cell, RefCell}, rc::Rc, time::Duration};
 
 const CSS: &str = "
 window.gsr { background: transparent; }
-.card { background: @window_bg_color; border-radius: 14px; padding: 5px 8px; margin: 0 14px 18px 14px;
+.card { border-radius: 14px; padding: 5px 8px; margin: 0 14px 18px 14px;
         border: 1px solid alpha(currentColor, 0.15); box-shadow: 0 6px 20px rgba(0,0,0,.45); font-size: 9.5pt; }
 .panel { border-top: 1px solid alpha(currentColor, 0.12); padding: 8px 4px 4px 4px; margin-top: 5px; }
 .rowlabel { opacity: .65; font-size: 8.5pt; }
 .bar button { padding: 3px 8px; min-height: 24px; }
-.rec { color: #e53935; }
-.replay { color: #fb8c00; }
+.card .rec { color: #e53935; }
+.card .replay { color: #fb8c00; }
+.swatch { border-radius: 5px; border: 1px solid alpha(currentColor, .35); }
 ";
 
 const MODES: [&str; 2] = ["record", "replay"];
@@ -29,6 +31,128 @@ const ACODECS: [&str; 3] = ["opus", "aac", "flac"];
 const STORAGE: [&str; 2] = ["ram", "disk"];
 const ABITRATES: [&str; 6] = ["auto", "96", "128", "160", "192", "320"];
 
+
+/// Distance between the card and the edge of the (larger, transparent) surface.
+const MARGIN_X: i32 = 14;
+const MARGIN_B: i32 = 18;
+
+#[derive(Clone)]
+struct Theme {
+    bg: String,
+    fg: String,
+    btn: String,
+    opacity: f64,
+}
+
+fn rgb(hex: &str) -> (u8, u8, u8) {
+    let c = gdk::RGBA::parse(hex).unwrap_or(gdk::RGBA::BLACK);
+    ((c.red() * 255.0).round() as u8, (c.green() * 255.0).round() as u8, (c.blue() * 255.0).round() as u8)
+}
+
+fn hex(c: &gdk::RGBA) -> String {
+    let (r, g, b) = ((c.red() * 255.0).round() as u8, (c.green() * 255.0).round() as u8, (c.blue() * 255.0).round() as u8);
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn theme_css(t: &Theme) -> String {
+    let (r, g, b) = rgb(&t.bg);
+    let (fr, fg_, fb) = rgb(&t.fg);
+    let (bg, fg, btn) = (&t.bg, &t.fg, &t.btn);
+    format!(
+        ".card {{ background: rgba({r},{g},{b},{op:.2}); color: {fg}; }}
+.card label, .card image, .card checkbutton, .card button, .card togglebutton, .card entry,
+.card spinbutton, .card text, .card dropdown {{ color: {fg}; }}
+.card button, .card togglebutton, .card dropdown > button {{
+    background: {btn}; background-image: none; border-color: transparent; box-shadow: none; text-shadow: none; }}
+.card button.flat, .card togglebutton.flat {{ background: transparent; }}
+.card button.flat:hover, .card togglebutton.flat:hover, .card button:hover, .card dropdown > button:hover {{ background: {btn}; }}
+.card togglebutton.flat:checked {{ background: {btn}; }}
+.card entry, .card spinbutton {{ background: {btn}; background-image: none; border-color: transparent; box-shadow: none; }}
+.card spinbutton button {{ background: transparent; }}
+.card checkbutton check {{ background: {btn}; border-color: rgba({fr},{fg_},{fb},.55); color: {fg}; }}
+.card checkbutton check:checked {{ background: {fg}; color: {bg}; }}
+.card switch {{ background: {btn}; border-color: transparent; }}
+.card switch:checked {{ background: rgba({fr},{fg_},{fb},.55); }}
+.card switch slider {{ background: {fg}; border-color: transparent; }}
+.card scale trough {{ background: {btn}; }}
+.card scale highlight {{ background: {fg}; }}
+.card scale slider {{ background: {fg}; border-color: transparent; }}
+.card separator {{ background: rgba({fr},{fg_},{fb},.2); }}
+.card scrollbar slider {{ background: rgba({fr},{fg_},{fb},.4); }}
+popover > contents {{ background: {bg}; color: {fg}; box-shadow: 0 2px 10px rgba(0,0,0,.4); }}
+popover label, popover row, popover listview, popover list, popover modelbutton {{ color: {fg}; background: transparent; }}
+popover row:hover, popover row:selected, popover modelbutton:hover {{ background: {btn}; }}
+tooltip, tooltip.background {{ background: {bg}; color: {fg}; }}
+",
+        op = t.opacity
+    )
+}
+
+/// Swatch button with an inline palette popover.
+fn color_picker(
+    theme: Rc<RefCell<Theme>>,
+    slot: fn(&mut Theme) -> &mut String,
+    hook: Rc<RefCell<Box<dyn Fn()>>>,
+) -> (gtk::MenuButton, Rc<dyn Fn()>) {
+    let current = move |theme: &Rc<RefCell<Theme>>| {
+        gdk::RGBA::parse(slot(&mut theme.borrow_mut()).as_str()).unwrap_or(gdk::RGBA::BLACK)
+    };
+    let area = gtk::DrawingArea::builder().content_width(46).content_height(16).css_classes(["swatch"]).build();
+    {
+        let theme = theme.clone();
+        area.set_draw_func(move |_, cr, w, h| {
+            let c = current(&theme);
+            cr.set_source_rgb(c.red() as f64, c.green() as f64, c.blue() as f64);
+            cr.rectangle(0.0, 0.0, w as f64, h as f64);
+            let _ = cr.fill();
+        });
+    }
+    let chooser = gtk::ColorChooserWidget::builder().use_alpha(false).show_editor(false).build();
+    chooser.set_rgba(&current(&theme));
+    {
+        let (theme, area) = (theme.clone(), area.clone());
+        chooser.connect_notify_local(Some("rgba"), move |ch, _| {
+            let h = hex(&ch.rgba());
+            if *slot(&mut theme.borrow_mut()) != h {
+                *slot(&mut theme.borrow_mut()) = h;
+                area.queue_draw();
+                (hook.borrow())();
+            }
+        });
+    }
+    let pop = gtk::Popover::builder().child(&chooser).build();
+    let btn = gtk::MenuButton::builder().child(&area).popover(&pop).build();
+    // Called after the theme was changed from outside (reset).
+    let sync: Rc<dyn Fn()> = {
+        let (theme, area, chooser) = (theme.clone(), area.clone(), chooser.clone());
+        Rc::new(move || {
+            chooser.set_rgba(&current(&theme));
+            area.queue_draw();
+        })
+    };
+    (btn, sync)
+}
+
+/// Readable text color and a matching button color for a given background.
+fn contrast_for(bg: &str) -> (String, String) {
+    let (r, g, b) = rgb(bg);
+    let lum = (0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64) / 255.0;
+    let (fg, towards) = if lum > 0.55 { ((0x1b, 0x1b, 0x1f), 0.0) } else { ((0xe6, 0xe6, 0xea), 255.0) };
+    let mix = |c: u8| (c as f64 + (towards - c as f64) * 0.14).round() as u8;
+    (
+        format!("#{:02x}{:02x}{:02x}", fg.0, fg.1, fg.2),
+        format!("#{:02x}{:02x}{:02x}", mix(r), mix(g), mix(b)),
+    )
+}
+
+fn first_icon(names: &[&str]) -> String {
+    let theme = gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
+    names
+        .iter()
+        .find(|n| theme.as_ref().is_some_and(|t| t.has_icon(n)))
+        .unwrap_or(&names[0])
+        .to_string()
+}
 
 fn dropdown(items: &[&str], current: &str) -> gtk::DropDown {
     let dd = gtk::DropDown::from_strings(items);
@@ -85,13 +209,67 @@ fn build(app: &gtk::Application) {
         .css_classes(["gsr"])
         .title("GPU Screen Recorder")
         .build();
-    if gtk4_layer_shell::is_supported() {
+    let layered = gtk4_layer_shell::is_supported();
+    if layered {
+        // The surface keeps one fixed size (transparent); only the card inside animates.
+        // That avoids re-configuring the layer surface, which looked like a respawn.
+        win.set_default_size(960, 400);
         win.init_layer_shell();
         win.set_layer(Layer::Overlay);
         win.set_anchor(Edge::Top, true);
         win.set_margin(Edge::Top, 6);
         win.set_keyboard_mode(KeyboardMode::OnDemand);
         win.set_namespace(Some("gsr-settings"));
+    }
+
+    // ---- look ----
+    let theme = Rc::new(RefCell::new(Theme {
+        bg: cfg.ui_bg.clone(),
+        fg: cfg.ui_fg.clone(),
+        btn: cfg.ui_btn.clone(),
+        opacity: cfg.ui_opacity.clamp(0.2, 1.0),
+    }));
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(&theme_css(&theme.borrow()));
+    if let Some(d) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(&d, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+    }
+    let hook: Rc<RefCell<Box<dyn Fn()>>> = Rc::new(RefCell::new(Box::new(|| {})));
+    // Background the text/button colors were last derived from.
+    let last_bg = Rc::new(RefCell::new(theme.borrow().bg.clone()));
+    let (bg_pick, bg_sync) = color_picker(theme.clone(), |t| &mut t.bg, hook.clone());
+    let (fg_pick, fg_sync) = color_picker(theme.clone(), |t| &mut t.fg, hook.clone());
+    let (btn_pick, btn_sync) = color_picker(theme.clone(), |t| &mut t.btn, hook.clone());
+    let opacity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.2, 1.0, 0.02);
+    opacity.set_value(theme.borrow().opacity);
+    opacity.set_draw_value(true);
+    opacity.set_value_pos(gtk::PositionType::Right);
+    opacity.set_format_value_func(|_, v| format!("{:.0}%", v * 100.0));
+    opacity.set_hexpand(true);
+    {
+        let (theme, hook) = (theme.clone(), hook.clone());
+        opacity.connect_value_changed(move |s| {
+            theme.borrow_mut().opacity = s.value();
+            (hook.borrow())();
+        });
+    }
+    let reset = gtk::Button::with_label("Reset look");
+    {
+        let (theme, opacity, hook, last_bg) = (theme.clone(), opacity.clone(), hook.clone(), last_bg.clone());
+        let syncs = [bg_sync.clone(), fg_sync.clone(), btn_sync.clone()];
+        reset.connect_clicked(move |_| {
+            let d = Config::default();
+            {
+                let mut t = theme.borrow_mut();
+                t.bg = d.ui_bg;
+                t.fg = d.ui_fg;
+                t.btn = d.ui_btn;
+            }
+            *last_bg.borrow_mut() = theme.borrow().bg.clone();
+            opacity.set_value(d.ui_opacity);
+            syncs.iter().for_each(|s| s());
+            (hook.borrow())();
+        });
     }
 
     // ---- controls ----
@@ -183,6 +361,12 @@ fn build(app: &gtk::Application) {
     let p_out = panel();
     field(&p_out, 0, 0, 3, "Output folder", &out_row);
     field(&p_out, 0, 1, 3, "Extra arguments", &extra);
+    let p_look = panel();
+    field(&p_look, 0, 0, 1, "Background", &bg_pick).set_halign(gtk::Align::Start);
+    field(&p_look, 1, 0, 1, "Text & icons", &fg_pick).set_halign(gtk::Align::Start);
+    field(&p_look, 2, 0, 1, "Buttons", &btn_pick).set_halign(gtk::Align::Start);
+    field(&p_look, 0, 1, 2, "Background opacity", &opacity);
+    field(&p_look, 2, 1, 1, " ", &reset).set_halign(gtk::Align::Start);
 
     // ---- bar ----
     let rec_icon = gtk::Image::from_icon_name("media-record-symbolic");
@@ -197,13 +381,24 @@ fn build(app: &gtk::Application) {
         .css_classes(["flat"])
         .visible(false)
         .build();
-    let gpu_label = gtk::Label::builder().label("GPU 0%").css_classes(["rowlabel"]).margin_start(6).margin_end(6).build();
+    rec_label.set_width_chars(10);
+    rec_label.set_xalign(0.0);
+    let gpu_label = gtk::Label::builder()
+        .label("GPU 0%")
+        .css_classes(["rowlabel"])
+        .margin_start(6)
+        .margin_end(6)
+        .width_chars(24)
+        .build();
 
     let (t_mode, l_mode) = section("media-playlist-repeat-symbolic", "Mode");
     let (t_src, l_src) = section("video-display-symbolic", "Source");
     let (t_video, l_video) = section("camera-video-symbolic", "Video");
     let (t_audio, l_audio) = section("audio-volume-high-symbolic", "Audio");
     let (t_out, l_out) = section("folder-symbolic", "Output");
+    let gear = first_icon(&["preferences-system-symbolic", "emblem-system-symbolic", "configure-symbolic", "applications-system-symbolic"]);
+    let (t_look, l_look) = section(&gear, "Appearance");
+    l_look.set_visible(false);
     let close = gtk::Button::builder().icon_name("window-close-symbolic").css_classes(["flat"]).build();
 
     let bar = gtk::Box::builder().spacing(2).css_classes(["bar"]).build();
@@ -214,33 +409,97 @@ fn build(app: &gtk::Application) {
     for t in [&t_mode, &t_src, &t_video, &t_audio, &t_out] {
         bar.append(t);
     }
+    bar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    bar.append(&t_look);
     bar.append(&close);
 
-    let stack = gtk::Stack::builder().vhomogeneous(false).hhomogeneous(true).visible(false).build();
-    let sections = [(t_mode, p_mode), (t_src, p_src), (t_video, p_video), (t_audio, p_audio), (t_out, p_out)];
+    let stack = gtk::Stack::builder()
+        .vhomogeneous(false)
+        .hhomogeneous(true)
+        .transition_type(gtk::StackTransitionType::Crossfade)
+        .transition_duration(160)
+        .interpolate_size(true)
+        .build();
+    let revealer = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideDown)
+        .transition_duration(220)
+        .child(&stack)
+        .build();
+    let sections = [
+        (t_mode, p_mode),
+        (t_src, p_src),
+        (t_video, p_video),
+        (t_audio, p_audio),
+        (t_out, p_out),
+        (t_look, p_look),
+    ];
     for (_, p) in &sections {
         stack.add_child(p);
     }
+
+    let card = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .css_classes(["card"])
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Start)
+        .build();
+    card.append(&bar);
+    card.append(&revealer);
+    win.set_child(Some(&card));
+
+    // Clicks outside the card must reach the windows below the (larger) transparent surface.
+    let set_region: Rc<dyn Fn()> = {
+        let (win, card) = (win.clone(), card.clone());
+        Rc::new(move || {
+            if !layered {
+                return;
+            }
+            if let (Some(surface), Some(b)) = (win.surface(), card.compute_bounds(&win)) {
+                let r = gtk::cairo::RectangleInt::new(
+                    b.x() as i32 + MARGIN_X,
+                    b.y() as i32,
+                    (b.width().ceil() as i32 - 2 * MARGIN_X).max(1),
+                    (b.height().ceil() as i32 - MARGIN_B).max(1),
+                );
+                surface.set_input_region(Some(&gtk::cairo::Region::create_rectangle(&r)));
+            }
+        })
+    };
+    // Keep the region in step with the card for the length of an animation.
+    let animate: Rc<dyn Fn()> = {
+        let (win, set_region) = (win.clone(), set_region.clone());
+        Rc::new(move || {
+            let start = Rc::new(Cell::new(None::<i64>));
+            let set_region = set_region.clone();
+            win.add_tick_callback(move |_, clock| {
+                let t = clock.frame_time();
+                let s = start.get().unwrap_or_else(|| {
+                    start.set(Some(t));
+                    t
+                });
+                set_region();
+                if t - s > 500_000 {
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
+        })
+    };
     for (t, p) in &sections {
-        let (stack, p, win) = (stack.clone(), p.clone(), win.clone());
+        let (stack, revealer, p, animate) = (stack.clone(), revealer.clone(), p.clone(), animate.clone());
         let all: Vec<gtk::ToggleButton> = sections.iter().map(|s| s.0.clone()).collect();
         t.connect_toggled(move |t| {
             if t.is_active() {
                 stack.set_visible_child(&p);
-                stack.set_visible(true);
                 all.iter().filter(|b| *b != t).for_each(|b| b.set_active(false));
+                revealer.set_reveal_child(true);
             } else if all.iter().all(|b| !b.is_active()) {
-                stack.set_visible(false);
+                revealer.set_reveal_child(false);
             }
-            // Let the layer surface shrink back to its content.
-            win.set_default_size(1, 1);
+            animate();
         });
     }
-
-    let card = gtk::Box::builder().orientation(gtk::Orientation::Vertical).css_classes(["card"]).build();
-    card.append(&bar);
-    card.append(&stack);
-    win.set_child(Some(&card));
 
     // ---- autosave + bar summaries ----
     let update: Rc<dyn Fn(bool)> = {
@@ -250,6 +509,7 @@ fn build(app: &gtk::Application) {
         );
         let abitrate = abitrate.clone();
         let split = split.clone();
+        let theme = theme.clone();
         let checks = checks.clone();
         Rc::new(move |write: bool| {
             let c = Config {
@@ -270,6 +530,10 @@ fn build(app: &gtk::Application) {
                 replay_storage: picked(&rstore, &STORAGE).into(),
                 output_dir: outdir.text().into(),
                 extra_args: extra.text().into(),
+                ui_bg: theme.borrow().bg.clone(),
+                ui_fg: theme.borrow().fg.clone(),
+                ui_btn: theme.borrow().btn.clone(),
+                ui_opacity: (theme.borrow().opacity * 100.0).round() / 100.0,
             };
 
             let replay = c.mode == Mode::Replay;
@@ -302,6 +566,28 @@ fn build(app: &gtk::Application) {
         })
     };
     update(false);
+    {
+        // Colors / opacity changed: restyle at once and save.
+        let (theme, provider, update, last_bg) = (theme.clone(), provider.clone(), update.clone(), last_bg.clone());
+        let (fg_sync, btn_sync) = (fg_sync.clone(), btn_sync.clone());
+        *hook.borrow_mut() = Box::new(move || {
+            // New background: pick readable text and button colors (still editable afterwards).
+            let new_bg = theme.borrow().bg.clone();
+            if new_bg != *last_bg.borrow() {
+                *last_bg.borrow_mut() = new_bg.clone();
+                let (fg, btn) = contrast_for(&new_bg);
+                {
+                    let mut t = theme.borrow_mut();
+                    t.fg = fg;
+                    t.btn = btn;
+                }
+                fg_sync();
+                btn_sync();
+            }
+            provider.load_from_string(&theme_css(&theme.borrow()));
+            update(true);
+        });
+    }
     for dd in [&mode, &src, &codec, &container, &bmode, &qual, &acodec, &abitrate, &rstore] {
         let f = update.clone();
         dd.connect_selected_notify(move |_| f(true));
@@ -377,8 +663,10 @@ fn build(app: &gtk::Application) {
     refresh();
     {
         let f = refresh.clone();
+        let set_region = set_region.clone();
         glib::timeout_add_local(Duration::from_secs(1), move || {
             f();
+            set_region();
             glib::ControlFlow::Continue
         });
     }
@@ -421,6 +709,7 @@ fn build(app: &gtk::Application) {
     win.add_controller(keys);
 
     win.present();
+    animate();
 }
 
 fn main() -> glib::ExitCode {

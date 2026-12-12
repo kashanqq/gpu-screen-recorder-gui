@@ -37,6 +37,11 @@ pub struct Config {
     pub replay_storage: String,
     pub output_dir: String,
     pub extra_args: String,
+    /// Widget look: colors as #rrggbb, opacity of the background 0.2..1.0
+    pub ui_bg: String,
+    pub ui_fg: String,
+    pub ui_btn: String,
+    pub ui_opacity: f64,
 }
 
 impl Default for Config {
@@ -59,6 +64,10 @@ impl Default for Config {
             replay_storage: "ram".into(),
             output_dir: "~/Videos".into(),
             extra_args: String::new(),
+            ui_bg: "#1e1e22".into(),
+            ui_fg: "#e6e6ea".into(),
+            ui_btn: "#3a3a44".into(),
+            ui_opacity: 0.95,
         }
     }
 }

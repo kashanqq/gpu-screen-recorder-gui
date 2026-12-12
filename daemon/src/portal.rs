@@ -2,7 +2,16 @@ use crate::{Cmd, Tx};
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use futures_util::StreamExt;
 
+/// Must match the installed `<APP_ID>.desktop` file.
+pub const APP_ID: &str = "io.github.kashanqq.GsrGui";
+
 async fn try_run(tx: Tx) -> Result<(), ashpd::Error> {
+    // Outside Flatpak the portal needs an explicit app id (KDE refuses without one).
+    if let Ok(id) = ashpd::AppID::try_from(APP_ID) {
+        if let Err(e) = ashpd::register_host_app(id).await {
+            eprintln!("gsr-daemon: cannot register app id: {e}");
+        }
+    }
     let gs = GlobalShortcuts::new().await?;
     let session = gs.create_session(Default::default()).await?;
     let mut activated = gs.receive_activated().await?;

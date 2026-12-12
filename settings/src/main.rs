@@ -32,10 +32,6 @@ const STORAGE: [&str; 2] = ["ram", "disk"];
 const ABITRATES: [&str; 6] = ["auto", "96", "128", "160", "192", "320"];
 
 
-/// Distance between the card and the edge of the (larger, transparent) surface.
-const MARGIN_X: i32 = 14;
-const MARGIN_B: i32 = 18;
-
 #[derive(Clone)]
 struct Theme {
     bg: String,
@@ -450,18 +446,30 @@ fn build(app: &gtk::Application) {
     // Clicks outside the card must reach the windows below the (larger) transparent surface.
     let set_region: Rc<dyn Fn()> = {
         let (win, card) = (win.clone(), card.clone());
+        let last = Rc::new(Cell::new((0, 0, 0, 0)));
         Rc::new(move || {
-            if !layered {
+            // Not laid out yet: bounds would be garbage.
+            if !layered || card.width() <= 1 {
                 return;
             }
             if let (Some(surface), Some(b)) = (win.surface(), card.compute_bounds(&win)) {
-                let r = gtk::cairo::RectangleInt::new(
-                    b.x() as i32 + MARGIN_X,
-                    b.y() as i32,
-                    (b.width().ceil() as i32 - 2 * MARGIN_X).max(1),
-                    (b.height().ceil() as i32 - MARGIN_B).max(1),
+                // compute_bounds is the border box (CSS margins are already excluded).
+                let (x, y) = (b.x().floor() as i32, b.y().floor() as i32);
+                let rect = (
+                    x,
+                    y,
+                    ((b.x() + b.width()).ceil() as i32 - x).max(1),
+                    ((b.y() + b.height()).ceil() as i32 - y).max(1),
                 );
+                if rect == last.get() {
+                    return;
+                }
+                last.set(rect);
+                let r = gtk::cairo::RectangleInt::new(rect.0, rect.1, rect.2, rect.3);
                 surface.set_input_region(Some(&gtk::cairo::Region::create_rectangle(&r)));
+                // GDK only sends the region with the next commit; without a new frame
+                // an idle widget would keep the old (tiny) region and ignore clicks.
+                win.queue_draw();
             }
         })
     };

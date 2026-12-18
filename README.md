@@ -2,7 +2,7 @@
 
 Lightweight Wayland front-end for [gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-recorder/about/).
 
-- `gsr-daemon` — resident, ~5 MB RSS, 0% CPU idle: global shortcuts (XDG portal), tray indicator, recorder process
+- `gsr-daemon` — resident, ~5 MB RSS, 0% CPU idle: global shortcuts (XDG portal), tray indicator (only while recording), recorder process
 - `gsr-settings` — thin overlay bar at the top: status, GPU use, expandable settings; exists only while open
 - `gsr-ctl` — `toggle | save | settings | status | quit`, for any compositor's own key binds
 

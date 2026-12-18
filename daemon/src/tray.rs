@@ -64,22 +64,33 @@ impl ksni::Tray for GsrTray {
     }
 }
 
-pub struct TrayHandle(Option<ksni::Handle<GsrTray>>);
+/// The indicator exists only while recording / replay buffer is active;
+/// when idle nothing is registered on the bus, so nothing shows in the panel.
+pub struct TrayHandle {
+    tx: Tx,
+    h: std::sync::Mutex<Option<ksni::Handle<GsrTray>>>,
+}
 
 impl TrayHandle {
     pub async fn update(&self, st: State) {
-        if let Some(h) = &self.0 {
-            h.update(|t| t.state = st).await;
+        let cur = self.h.lock().unwrap().clone();
+        match (st, cur) {
+            (State::Idle, Some(h)) => {
+                self.h.lock().unwrap().take();
+                h.shutdown().await;
+            }
+            (State::Idle, None) => {}
+            (_, Some(h)) => {
+                h.update(|t| t.state = st).await;
+            }
+            (_, None) => match (GsrTray { tx: self.tx.clone(), state: st }).spawn().await {
+                Ok(h) => *self.h.lock().unwrap() = Some(h),
+                Err(e) => eprintln!("gsr-daemon: tray unavailable: {e}"),
+            },
         }
     }
 }
 
-pub async fn spawn(tx: Tx) -> TrayHandle {
-    match (GsrTray { tx, state: State::Idle }).spawn().await {
-        Ok(h) => TrayHandle(Some(h)),
-        Err(e) => {
-            eprintln!("gsr-daemon: tray unavailable: {e}");
-            TrayHandle(None)
-        }
-    }
+pub fn new(tx: Tx) -> TrayHandle {
+    TrayHandle { tx, h: std::sync::Mutex::new(None) }
 }

@@ -127,8 +127,8 @@ async fn main() {
     // (state, recording since, recorder pid)
     let shared = Arc::new(Mutex::new((State::Idle, std::time::Instant::now(), 0i32)));
 
-    // Tray indicator
-    let tray = tray::spawn(tx.clone()).await;
+    // Tray indicator (shown only while recording)
+    let tray = tray::new(tx.clone());
 
     // Global shortcuts via portal (optional)
     tokio::spawn(portal::run(tx.clone()));
